@@ -2,6 +2,7 @@
   "_readme": "Copy this file to config/rules.json and edit it. config/rules.json is in .gitignore, so your rules stay on your machine. Keys starting with _ are notes and are ignored.",
 
   "needs_sponsorship": true,
+  "max_years_required": 5,
   "_needs_sponsorship": "true: postings that say they will not sponsor are skipped and every employer is looked up on h1bdata.info. false: no sponsorship checks at all.",
 
   "ban_years_of_experience_count": true,
