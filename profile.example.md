@@ -53,7 +53,8 @@ Score fit from 0 to 100 on the full posting, then state the odds separately when
 # APPLICATION TRACKER
 
 ### ACTIVE
-- **[Company] ([legal or filing name]), [Title], req [ID], [City ST].** **APPLIED [Mon D]** via [system] ([confirmation mail subject], [date]). [Score]. [H-1B line]. [Pay]. [link]
+- **[Company] ([legal or filing name]), [Title], req [ID], [City ST].** **APPLIED [Mon D]** via [system] ([confirmation mail subject], [date]). Fit [score]. H-1B: [n] LCAs. [Pay]. [link]
+- Keep one line per application in this format: `tools/joblayers.py stuck` reads the APPLIED date, the "Fit" score and the H-1B count from it. Add **REJECTED [Mon D]** to the line when a rejection comes in, and MOVED FORWARD or INTERVIEW when a person moves it on.
 
 ### Rejected: 0
 [Company req ID (date, days after applying)] · ...

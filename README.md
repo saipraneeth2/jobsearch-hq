@@ -51,13 +51,14 @@ python3 -I tools/joblayers.py scan -H 48 -L 200
 
 4. Open Claude Code in this folder and say "start the run".
 
-## The three chats
+## The chats
 
-You can run everything in one chat, but it works best as three, each opened in this folder:
+You can run everything in one chat, but it works best as three, each opened in this folder, plus an optional fourth:
 
 - **RUN:** the daily search. Reads everything, changes only `runs/`, `handoff/` and facts in `profile.md`.
 - **RESUME:** builds a tailored resume, cover letter and form answers for one posting in `resume/builds/<Company>_<ReqID>/`, using only facts from `profile.md`. When the PDF passes its checks, the chat saves a copy to a folder named for the job (by default `~/Desktop/JOBS/<Company> <Role>/`), so you don't have to save it from the chat yourself.
 - **MAKE CHANGES:** applies the changes RUN queues in `handoff/changes_queue.md` (profile, LinkedIn text, portfolio), only after you say "apply changes".
+- **RERUN** (optional): follows up on applications that went quiet. It lists the ones 21+ days old with a good fit score and no reply, checks mail and the posting links, asks you what each status portal shows, finds a recruiter contact and records where it came from, then drafts a short follow-up for each one still under review. Each email goes out only after your yes. Playbook: [docs/RERUN.md](docs/RERUN.md).
 
 `python3 -I tools/recent_chats.py -H 24` lets each chat see what the others did.
 
@@ -72,6 +73,7 @@ You can run everything in one chat, but it works best as three, each opened in t
 | `tools/joblayers.py lint` | Checks your materials against your rules before you send them |
 | `tools/joblayers.py clean` | Removes invisible characters from .md, .txt, .html and .docx |
 | `tools/joblayers.py export` | Saves a finished resume and cover letter into a folder named for the job |
+| `tools/joblayers.py stuck` | Ranks applications that went quiet and keeps the follow-up ledger and worklist |
 | `tools/sweeps/li_sweep.py` | LinkedIn public search sweep with full posting reads |
 | `tools/sweeps/bi_sweep.py` | Built In sweep |
 | `tools/recent_chats.py` | Recent activity from your other job chats |

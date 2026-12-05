@@ -13,6 +13,8 @@
   clean  Remove invisible characters and odd spaces from .md, .txt, .html and .docx files.
   export Save a finished resume (and cover letter) into a folder named for the job, at a place you
          set in config/rules.json, so you never need the chat app's save dialog.        (RESUME)
+  stuck  Applications 21+ days old, fit 70+, no rejection and no reply: a ranked list, a ledger
+         and a worklist for polite follow-ups (handoff/rerun/; playbook docs/RERUN.md).  (RERUN)
 
 Personal rules live in config/rules.json (copy config/rules.example.json). Nothing personal is in this file.
 Board registry: tools/boards/ ("Employer registry by the career-ops contributors, CC BY 4.0,
@@ -1313,6 +1315,492 @@ def cmd_h1b(a):
     _save(H1B_CACHE, cache)
 
 
+# ----------------------------------------------------------------------------- stuck (RERUN)
+
+RERUN_DIR = os.path.join(ROOT, "handoff", "rerun")
+LEDGER = os.path.join(RERUN_DIR, "ledger.csv")
+WORKLIST = os.path.join(RERUN_DIR, "worklist.md")
+LEDGER_COLS = ["key", "company", "role", "req_id", "applied", "fit", "posting_url", "status_link", "posting_status",
+               "posting_checked", "mail_checked", "portal_status", "portal_checked", "contact_name", "contact_email",
+               "contact_source", "followup1_date", "followup2_date", "outcome", "outcome_date", "notes"]
+MON3 = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+MON_RX = r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})\b"
+APPLIED_RX = re.compile(r"\b(?:APPLIED|Applied)\b[^.;]{0,45}?" + MON_RX)
+SKIP_TAGS = [("rejected", re.compile(r"\bREJECTED\b")), ("req cancelled", re.compile(r"REQ CANCELLED")),
+             ("fully closed", re.compile(r"FULLY CLOSED")), ("not applied", re.compile(r"\bnot (re)?applied\b")),
+             ("unconfirmed", re.compile(r"unconfirmed", re.I))]
+PROGRESS_RX = re.compile(r"MOVED FORWARD|passed the [\w -]{0,40}screen|INTERVIEW")
+PORTALS = [(r"governmentjobs", "governmentjobs.com/Applications/Index (sign in)"),
+           (r"myworkdayjobs|\bWorkday\b", "employer's Workday site (Sign In, then Candidate Home)"),
+           (r"icims|iCIMS", "employer's iCIMS dashboard (sign in on its careers site)"),
+           (r"dayforce|Dayforce", "Dayforce candidate portal (sign in, My Applications)"),
+           (r"successfactors|SuccessFactors", "SuccessFactors career site (sign in, My Applications)"),
+           (r"oraclecloud|\bOracle\b", "Oracle candidate experience (sign in with the mailed code)"),
+           (r"workforcenow|\bADP\b", "ADP Workforce Now recruiting page (sign in)"),
+           (r"jobvite|Jobvite", "Jobvite has no candidate page; reply to the confirmation mail"),
+           (r"taleo|Taleo", "Taleo (sign in, My Jobpage)"),
+           (r"lever\.co|\bLever\b", "Lever has no status page"),
+           (r"ashbyhq|\bAshby\b", "Ashby has no candidate page"),
+           (r"joinhandshake|Handshake", "Handshake (Applications tab)")]
+
+
+def profile_lines():
+    try:
+        return open(PROFILE, encoding="utf-8").read().splitlines()
+    except Exception:
+        return []
+
+
+def _mdate(mon, day, today):
+    m = MON3.index(mon[:3].title()) + 1
+    d = datetime(today.year, m, int(day)).date()
+    return datetime(today.year - 1, m, int(day)).date() if d > today + timedelta(days=2) else d
+
+
+def _company_role(head):
+    """'Acme (Acme Holdings, Inc.), Junior Business Analyst' -> (company, role): split at the first comma outside ()."""
+    depth = 0
+    for i, ch in enumerate(head):
+        depth += ch == "("
+        depth -= ch == ")"
+        if ch == "," and depth == 0:
+            return head[:i].strip(), head[i + 1:].strip()
+    return head.strip(), ""
+
+
+def _clean_role(role, req):
+    """Drop req, job-number and location pieces: 'Business Analyst I, Store Operations, 2026-123456, Austin TX' -> first two."""
+    role = re.sub(r"\s*\((?:job|Job|req|Req|REQ)\b[^)]*\)", "", role)
+    if req and len(req) >= 4:
+        role = re.sub(r"\s*\b" + re.escape(req) + r"\b", "", role)
+    segs, depth, cur = [], 0, ""
+    for ch in role:
+        depth += ch == "("
+        depth -= ch == ")"
+        if ch == "," and depth == 0:
+            segs.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    segs.append(cur.strip())
+    keep = segs[:1]
+    for s in segs[1:]:
+        if (req and req in s) or re.match(r"(?i)(req|job|job id|ref|id)\b", s) or re.search(r"\b[A-Z]{2}\b(\s*\(|$)", s) \
+                or re.search(r"(?i)\bremote\b|\bhybrid\b|on ?site|\bonsite\b|office", s) or re.search(r"\d{4,}", s):
+            continue
+        keep.append(s)
+    return ", ".join(x for x in keep if x).strip(" ,")
+
+
+def _req(head):
+    rxs = [r"\b(?:[Rr]eq(?:uisition)?|REQ)\s*#?\s*[-_]?([A-Za-z]{0,4}[-_]?\d[\w-]*)",
+           r"\b(?:Job ID|job|Job|Ref)\s*#?\s*(\d[\w-]*)",
+           r"\b(J-\d{3,}|JR-?\d{4,}|R[-_]?\d{4,}[\w-]*|WD\d{5,}|REF\d+\w*|\d{4}-\d{3,})\b",
+           r"(?<![\w$,.-])(\d{5,})\b"]
+    for rx in rxs:
+        m = re.search(rx, head)
+        if m:
+            return m.group(1).strip("-_.,")
+    return ""
+
+
+def _fit(text):
+    """Fit score in an ACTIVE entry: the RESUME chat's score first (it read the full posting), then any other."""
+    for rx, src in ((r"\bRESUME (?:chat )?scored (?:about )?(\d{2})\b", "RESUME"),
+                    (r"built the resume[^(.]{0,60}\((?:fit )?(?:about )?(\d{2})\b", "RESUME"),
+                    (r"\b[Ff]it:? (?:about )?(\d{2})\b", "fit"),
+                    (r"\b[Ss]core[ds]?:? (?:about )?(\d{2})\b", "scored")):
+        m = re.search(rx, text)
+        if m:
+            return int(m.group(1)), src
+    return None, ""
+
+
+def _sponsor(text, head):
+    """Sponsorship strength from the entry's own H-1B line ("H-1B: 120 LCAs"); empty when needs_sponsorship is false."""
+    if not NEEDS_SPONSOR:
+        return ""
+    if re.search(r"\[OPT runway\]|OPT-only|never filed", text):
+        return "weak"
+    if re.search(r"\bUniversity\b|cap-exempt|National Laboratory", head + " " + text[:400]):
+        return "strong"
+    n = [int(x.replace(",", "")) for x in re.findall(r"(\d[\d,]*) LCAs?\b", text)]
+    if not n:
+        return "thin" if re.search(r"[Tt]hin sponsor", text) else "?"
+    top = max(n)
+    return "strong" if top >= 50 else "medium" if top >= 10 else "thin" if top >= 1 else "weak"
+
+
+def _portal(text):
+    for rx, label in PORTALS:
+        if re.search(rx, text):
+            return label
+    return ""
+
+
+def _urls(text):
+    return [u.rstrip(".,;)") for u in re.findall(r"https?://[^\s)>\]\"'*]+", text) if "h1bdata" not in u]
+
+
+def active_entries(today):
+    """Every application entry in profile.md ACTIVE; lines joined with ' · ' hold several short entries."""
+    lines = profile_lines()
+    try:
+        start = next(i for i, l in enumerate(lines) if l.startswith("### ACTIVE"))
+    except StopIteration:
+        return []
+    out = []
+    for i in range(start + 1, len(lines)):
+        line = lines[i]
+        if line.startswith("### "):
+            break
+        if not line.startswith("- **"):
+            continue
+        body = line[2:]
+        parts = body.split(" · ") if body.count(" · ") >= 2 and not APPLIED_RX.search(body) else [body]
+        for p in parts:
+            m = re.match(r"\*\*(.+?)\*\*", p.strip())
+            if not m:
+                continue
+            head = m.group(1).strip().rstrip(".")
+            co, role = _company_role(head)
+            role = _clean_role(role, _req(head))
+            e = {"line": i + 1, "text": p, "head": head, "company": co, "role": role, "req": _req(head),
+                 "applied": None, "skip": "", "progress": bool(PROGRESS_RX.search(p)), "source": "ACTIVE"}
+            am = APPLIED_RX.search(p)
+            if not am and len(parts) > 1:
+                am = re.search(r"\(\s*" + MON_RX, p)
+            if am:
+                e["applied"] = _mdate(am.group(1), am.group(2), today)
+            for tag, rx in SKIP_TAGS:
+                if rx.search(p):
+                    e["skip"] = tag
+                    break
+            e["fit"], e["fit_src"] = _fit(p)
+            rm = re.search(r"\bRUN (?:scored )?(?:about )?(\d{2})\b", p)
+            e["run"] = int(rm.group(1)) if rm else None
+            e["sponsor"] = _sponsor(p, head)
+            urls = _urls(p)
+            e["url"] = urls[-1] if urls else ""
+            e["portal"] = _portal(p)
+            out.append(e)
+    return out
+
+
+def _ckey(s):
+    return norm(re.sub(r"\(.*?\)", "", s or ""))[:6]
+
+
+def _words(s):
+    return {w for w in re.findall(r"[a-z]{3,}", (s or "").lower()) if w not in ("analyst", "the", "and", "for", "with")}
+
+
+def _digits(s):
+    d = re.sub(r"\D", "", s or "")
+    return d if len(d) >= 3 else ""
+
+
+OUTCOME_COLS = ["date_applied", "company", "req_id", "title", "score", "sponsor_evidence", "status", "notes"]
+
+
+def load_outcomes():
+    """resume/outcomes.csv (optional). Columns read: date_applied (YYYY-MM-DD), company, req_id, title, score,
+    sponsor_evidence, status ("applied" for a sent application) and notes. Missing columns count as empty."""
+    try:
+        import csv
+        with open(OUTCOMES, encoding="utf-8") as f:
+            return [dict({c: "" for c in OUTCOME_COLS}, **{k: (v or "") for k, v in r.items() if k}) for r in csv.DictReader(f)]
+    except Exception:
+        return []
+
+
+def _tnorm(s):
+    return norm(re.sub(r"\(.*?\)", "", s or ""))
+
+
+def _outcome_match(e, rows):
+    best = None
+    for r in rows:
+        if _ckey(r["company"]) != _ckey(e["company"]):
+            continue
+        d, ed = _digits(r["req_id"]), _digits(e["req"])
+        if d and d in re.sub(r"\D", " ", e["text"]).split():
+            return r
+        a, b = _tnorm(r["title"]), _tnorm(e["role"] or e["head"])
+        same_day = False
+        try:
+            same_day = bool(e["applied"]) and abs((datetime.strptime(r["date_applied"], "%Y-%m-%d").date() - e["applied"]).days) <= 1
+        except (ValueError, TypeError):
+            pass
+        if d and ed and d != ed:
+            if same_day and len(a) >= 6 and (a in b or b in a):
+                return r  # same application under another ID (a public job number vs the employer's internal req)
+            continue
+        if best is None and (len(_words(r["title"]) & _words(e["role"] or e["head"])) >= 2 or (len(a) >= 6 and len(b) >= 6 and (a in b or b in a))
+                             or (same_day and (_words(r["title"]) & _words(e["role"] or e["head"]) or not r["title"]))):
+            best = r
+    return best
+
+
+def outcomes_only(entries, rows, today):
+    """Applications marked 'applied' in resume/outcomes.csv that profile.md ACTIVE does not list."""
+    lines = profile_lines()
+    text = "\n".join(lines)
+    rs, re_ = text.find("### Rejected"), text.find("\n### ", text.find("### Rejected") + 5)
+    rejected_sec = text[rs:re_] if rs >= 0 else ""
+    out = []
+    for r in rows:
+        if (r.get("status") or "").strip() != "applied" or not r.get("date_applied"):
+            continue
+        if any(_outcome_match(e, [r]) for e in entries):
+            continue
+        co = re.sub(r"\s*\(.*$", "", r["company"]).strip()
+        title = r["title"]
+        dead = False
+        if co and title and re.search(re.escape(co) + r"[^.\n]{0,4}" + re.escape(title.split(",")[0][:25]), rejected_sec, re.I):
+            dead = True
+        url, ln = "", 0
+        for m in re.finditer(re.escape(co), text):
+            win = text[m.start(): m.start() + 1200]
+            cut = re.search(r" - \*\*| - Skipped|\*\*\[|\*\*APPLIED|\n", win[5:])
+            win = win[: cut.start() + 5] if cut else win
+            if re.search(r"\bREJECTED\b", win):
+                dead = True
+            u = _urls(win)
+            if u and not url:
+                url, ln = u[0], text.count("\n", 0, m.start()) + 1
+        try:
+            applied = datetime.strptime(r["date_applied"], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        score = int(r["score"]) if (r.get("score") or "").isdigit() else None
+        req = r.get("req_id", "")
+        req = "" if re.search(r"(?i)not in|unverified|none|\s", req) else req
+        out.append({"line": ln, "text": r.get("notes", ""), "head": "%s, %s" % (co, title), "company": co, "role": title,
+                    "req": req, "applied": applied, "skip": "rejected" if dead else "",
+                    "progress": False, "fit": score, "fit_src": "outcomes.csv", "run": None,
+                    "sponsor": _sponsor(r.get("sponsor_evidence", ""), co), "url": url,
+                    "portal": _portal(r.get("notes", "") + " " + url), "source": "outcomes.csv only"})
+    return out
+
+
+def ledger_key(company, req, role):
+    co = "-".join(re.findall(r"[a-z0-9]+", re.sub(r"\(.*?\)", "", company).lower())[:4])
+    tail = "-".join(re.findall(r"[a-z0-9]+", req.lower())) if req and not re.search(r"\s", req.strip()) else \
+        "-".join(re.findall(r"[a-z0-9]+", role.lower())[:3])
+    return (co + "-" + tail).strip("-")
+
+
+def load_ledger():
+    import csv
+    if not os.path.exists(LEDGER):
+        return []
+    return [dict({c: "" for c in LEDGER_COLS}, **{k: (v or "") for k, v in r.items() if k}) for r in csv.DictReader(open(LEDGER, encoding="utf-8"))]
+
+
+def save_ledger(rows):
+    import csv
+    os.makedirs(RERUN_DIR, exist_ok=True)
+    tmp = LEDGER + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=LEDGER_COLS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+    os.replace(tmp, LEDGER)
+
+
+def _ledger_row(e, ledger):
+    k = ledger_key(e["company"], e["req"], e["role"])
+    for r in ledger:
+        if r["key"] == k:
+            return r
+        if r["req_id"] and _digits(r["req_id"]) and _digits(r["req_id"]) == _digits(e["req"]) and _ckey(r["company"]) == _ckey(e["company"]):
+            return r
+        if _ckey(r["company"]) == _ckey(e["company"]) and norm(r["role"]) and norm(r["role"]) == norm(e["role"]):
+            return r
+        if _ckey(r["company"]) == _ckey(e["company"]) and e["applied"] and r["applied"] == e["applied"].isoformat() \
+                and not (_digits(r["req_id"]) and _digits(e["req"]) and _digits(r["req_id"]) != _digits(e["req"])):
+            return r
+    return None
+
+
+def _bdays(a, b):
+    """Weekdays after a, up to and including b."""
+    n, d = 0, a
+    while d < b:
+        d += timedelta(days=1)
+        n += d.weekday() < 5
+    return n
+
+
+def _d(s):
+    try:
+        return datetime.strptime((s or "")[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def rank_points(c):
+    pts = c["fit"] or 0
+    pts += 3 if c["age"] <= 45 else 1 if c["age"] <= 75 else -2
+    pts += {"OPEN": 5, "CLOSED": -4}.get(c["posting"], 0)
+    pts += 4 if c["contact"] else 0
+    pts += {"strong": 3, "medium": 1, "thin": -1, "weak": -3}.get(c["sponsor"], 0)
+    pts += 2 if c["progress"] else 0
+    return pts
+
+
+def write_worklist(ledger, today):
+    """handoff/rerun/worklist.md from the ledger, in four groups, each sorted by rank."""
+    groups = {"portal": [], "followup": [], "waiting": [], "closed": []}
+    for r in ledger:
+        name = "**%s, %s%s**" % (re.sub(r"\s*\(.*?\)", "", r["company"]), r["role"], " (%s)" % r["req_id"] if r["req_id"] else "")
+        applied = _d(r["applied"])
+        age = (today - applied).days if applied else 0
+        fit = int(r["fit"]) if r["fit"].isdigit() else 0
+        has_contact = bool(r["contact_name"] or r["contact_email"])
+        pts = rank_points({"fit": fit, "age": age, "posting": r["posting_status"], "contact": has_contact, "sponsor": "", "progress": bool(r["portal_status"])})
+        f1, f2 = _d(r["followup1_date"]), _d(r["followup2_date"])
+        posting = (r["posting_status"] or "unknown").lower()
+        if r["outcome"]:
+            groups["closed"].append((0, "%s: %s %s. %s" % (name, r["outcome"], r["outcome_date"], r["notes"][:140])))
+            continue
+        contact = "%s, %s (%s)" % (r["contact_name"] or "name unknown", r["contact_email"] or "no address", r["contact_source"] or "source not recorded") \
+            if has_contact else "none yet"
+        if f2:
+            left = 14 - (today - f2).days
+            groups["waiting"].append((-left, "%s: 2nd follow-up sent %s (%d days ago). %s" % (
+                name, r["followup2_date"], (today - f2).days, "Close as ghosted now." if left <= 0 else "Ghosted in %d days if no reply." % left)))
+        elif f1:
+            bd = _bdays(f1, today)
+            groups["waiting" if bd < 10 else "followup"].append((pts, "%s: 1st follow-up sent %s (%d business days ago). %s" % (
+                name, r["followup1_date"], bd, "2nd follow-up due." if bd >= 10 else "2nd due after 10 business days.")))
+        elif r["portal_status"] and re.search(r"review|submitted|consider|process|screen|received|active|hiring manager", r["portal_status"], re.I):
+            groups["followup"].append((pts, "%s: portal says \"%s\" (%s). %d days since applying, fit %s, posting %s. Contact: %s." % (
+                name, r["portal_status"], r["portal_checked"] or "date?", age, r["fit"] or "?", posting, contact)))
+        elif re.match(r"(?i)(lever|jazzhr|ashby|jobvite)[^.]*no (status|candidate)", r["status_link"]):
+            groups["portal"].append((pts - 100, "%s: %d days, fit %s, posting %s. %s. Your call: follow up or drop." % (
+                name, age, r["fit"] or "?", posting, r["status_link"].rstrip("."))))
+        else:
+            groups["portal"].append((pts, "%s: %d days, fit %s, posting %s. Check: %s%s" % (
+                name, age, r["fit"] or "?", posting, r["status_link"] or "(no status link yet)",
+                (". Last seen: " + r["portal_status"]) if r["portal_status"] else "")))
+    titles = [("portal", "Needs your portal check"), ("followup", "Ready for a follow-up"),
+              ("waiting", "Waiting on a reply"), ("closed", "Closed")]
+    out = ["# RERUN worklist, %s" % today.isoformat(), "",
+           "Built by `python3 -I tools/joblayers.py stuck -o` from handoff/rerun/ledger.csv. The ledger is the record; this file is rebuilt every session.", ""]
+    for k, ttl in titles:
+        items = [x for _, x in sorted(groups[k], key=lambda p: -p[0])]
+        out += ["## %s (%d)" % (ttl, len(items)), ""] + (["%d. %s" % (i, x) for i, x in enumerate(items, 1)] or ["None."]) + [""]
+    os.makedirs(RERUN_DIR, exist_ok=True)
+    with open(WORKLIST, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+    print("wrote %s" % os.path.relpath(WORKLIST, ROOT))
+
+
+def cmd_stuck(a):
+    today = datetime.now().date()
+    entries = active_entries(today)
+    rows = load_outcomes()
+    for e in entries:
+        o = _outcome_match(e, rows)
+        if o and e["fit"] is None and (o.get("score") or "").isdigit():
+            e["fit"], e["fit_src"] = int(o["score"]), "outcomes.csv"
+        if o and not e["req"] and o.get("req_id") and not re.search(r"\s|unverified|none|not in", o["req_id"], re.I):
+            e["req"] = o["req_id"]
+    entries += outcomes_only(entries, rows, today)
+    ledger = load_ledger()
+    skipped = {}
+    cands, soon, unscored = [], [], []
+    for e in entries:
+        if not e["applied"]:
+            continue
+        age = (today - e["applied"]).days
+        lr = _ledger_row(e, ledger)
+        if e["skip"]:
+            skipped[e["skip"]] = skipped.get(e["skip"], 0) + 1
+            continue
+        if lr and lr["outcome"]:
+            skipped["closed in ledger"] = skipped.get("closed in ledger", 0) + 1
+            continue
+        e.update(age=age, ledger=lr, contact=bool(lr and (lr["contact_email"] or lr["contact_name"])),
+                 posting=(lr["posting_status"] if lr else "") or "?")
+        if e["fit"] is None:
+            if age >= a.days:
+                unscored.append(e)
+            continue
+        if e["fit"] < a.min_fit:
+            continue
+        if age >= a.days:
+            cands.append(e)
+        elif age >= a.days - 7:
+            soon.append(e)
+    if a.live:
+        li_last = 0.0
+        for c in cands:
+            url = (c["ledger"] or {}).get("posting_url") or c["url"]
+            if not url:
+                continue
+            if "linkedin.com" in url:
+                time.sleep(max(0, 2.0 - (time.time() - li_last)))
+                li_last = time.time()
+            r = fetch_posting(url)
+            c["posting"] = {True: "OPEN", False: "CLOSED", None: "UNKNOWN"}[r["open"]]
+            c["live_note"] = "; ".join(x for x in (r.get("applicants"), r.get("note"), "http %s" % r["status"] if r["status"] not in (200, None) else "") if x)
+    for c in cands:
+        c["points"] = rank_points(c)
+    cands.sort(key=lambda c: (-c["points"], -c["age"]))
+    print("STUCK as of %s: applied %d+ days ago, fit %d+, no rejection, not closed in the ledger: %d" % (today, a.days, a.min_fit, len(cands)))
+    print("rank = fit, +3 if 21 to 45 days (+1 to 75, -2 older), +5 open / -4 closed posting, +4 known contact, "
+          + ("+3 strong / +1 medium / -1 thin / -3 weak sponsorship, " if NEEDS_SPONSOR else "")
+          + "+2 if a human moved it forward\n")
+    print("  # pts fit days posting  sponsor contact ledger | employer | role | req | applied | where")
+    for i, c in enumerate(cands, 1):
+        where = "profile.md line %d" % c["line"] if c["source"] == "ACTIVE" else "%s%s" % (c["source"], ", profile.md line %d" % c["line"] if c["line"] else "")
+        print("%3d %3d %3d %4d %-8s %-7s %-7s %-6s | %s | %s | %s | %s | %s" % (
+            i, c["points"], c["fit"], c["age"], c["posting"][:8], c["sponsor"] or "-", "yes" if c["contact"] else "no",
+            "in" if c["ledger"] else "NEW", c["company"][:44], (c["role"] or "?")[:56], c["req"] or "-", c["applied"].isoformat(), where))
+        url = (c["ledger"] or {}).get("posting_url") or c["url"]
+        extra = [x for x in ("posting " + url if url else "no posting link on file", c.get("live_note"),
+                             "status: " + ((c["ledger"] or {}).get("status_link") or c["portal"] or "portal unknown"),
+                             "moved forward or passed a screen" if c["progress"] else "", "fit from " + c["fit_src"],
+                             "RUN %s" % c["run"] if c["run"] and c["run"] != c["fit"] else "") if x]
+        print("        " + " | ".join(extra))
+    if soon:
+        print("\nComing up (fit %d+, %d to %d days old; they qualify on the date shown):" % (a.min_fit, a.days - 7, a.days - 1))
+        for e in sorted(soon, key=lambda e: e["applied"]):
+            print("    %s %s, %s (%s), fit %d, applied %s" % ((e["applied"] + timedelta(days=a.days)).strftime("%b %d"), e["company"][:40],
+                                                         (e["role"] or "?")[:50], e["req"] or "-", e["fit"], e["applied"]))
+    if unscored:
+        print("\n%d more are %d+ days old with no fit score on file%s" % (len(unscored), a.days, ":" if a.unscored else " (list them with -u)."))
+        if a.unscored:
+            for e in sorted(unscored, key=lambda e: e["applied"]):
+                print("    %s, %s | applied %s | profile.md line %s" % (e["company"][:44], (e["role"] or "?")[:50], e["applied"], e["line"]))
+    if skipped:
+        print("\nLeft out: " + ", ".join("%s %d" % kv for kv in sorted(skipped.items())))
+    if a.write:
+        added = 0
+        for c in cands:
+            lr = c["ledger"]
+            if lr is None:
+                lr = {k: "" for k in LEDGER_COLS}
+                lr.update(key=ledger_key(c["company"], c["req"], c["role"]), company=c["company"], role=c["role"], req_id=c["req"],
+                          applied=c["applied"].isoformat(), fit=str(c["fit"]), posting_url=c["url"],
+                          status_link=("hint: " + c["portal"]) if c["portal"] else "",
+                          notes="added by stuck %s (%s%s%s)" % (today, c["source"], ", line %d" % c["line"] if c["line"] else "",
+                                                          "; sponsorship " + c["sponsor"] if c["sponsor"] else ""))
+                ledger.append(lr)
+                c["ledger"] = lr
+                added += 1
+            if a.live and c["posting"] in ("OPEN", "CLOSED", "UNKNOWN"):
+                lr["posting_status"], lr["posting_checked"] = c["posting"], today.isoformat()
+        save_ledger(ledger)
+        print("\nledger: %d new row(s) added, %d rows in all (%s)" % (added, len(ledger), os.path.relpath(LEDGER, ROOT)))
+    if a.worklist:
+        write_worklist(load_ledger() if not a.write else ledger, today)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
@@ -1359,6 +1847,14 @@ def main():
     s.add_argument("-t", "--to", help="folder pattern for this one export (default: resume_export.folder in config/rules.json)")
     s.add_argument("-R", "--replace", action="store_true", help="replace a different file already there (the old one is kept as \"(previous)\")")
     s.set_defaults(fn=cmd_export)
+    s = sub.add_parser("stuck", help="RERUN: applications 21+ days old with no reply, ranked for follow-up")
+    s.add_argument("-d", "--days", type=int, default=21, help="minimum days since applying (default 21)")
+    s.add_argument("-m", "--min-fit", type=int, default=70, help="minimum fit score (default 70)")
+    s.add_argument("-l", "--live", action="store_true", help="check each posting link now (open or closed)")
+    s.add_argument("-w", "--write", action="store_true", help="add new candidates to handoff/rerun/ledger.csv (with -l, also record posting status)")
+    s.add_argument("-u", "--unscored", action="store_true", help="list old applications that have no fit score")
+    s.add_argument("-o", "--worklist", action="store_true", help="rebuild handoff/rerun/worklist.md from the ledger")
+    s.set_defaults(fn=cmd_stuck)
     a = ap.parse_args()
     if not getattr(a, "fn", None):
         ap.print_help()

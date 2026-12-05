@@ -32,6 +32,21 @@ Personal rules come from `config/rules.json` (copy `config/rules.example.json`).
 - Exit code 1 on any FAIL.
 - `clean <file> [-w]` reports, or with `-w` removes, invisible characters and odd spaces in .md, .txt, .html and .docx files (a .bak copy is kept).
 
+## RERUN (applications that went quiet)
+
+`python3 -I tools/joblayers.py stuck` lists applications applied 21+ days ago with fit 70+, no REJECTED, REQ CANCELLED or FULLY CLOSED tag, and not closed in `handoff/rerun/ledger.csv`. The process around it is in [docs/RERUN.md](../docs/RERUN.md), including the profile.md line format it reads.
+
+- **Where it reads:** every entry in profile.md `### ACTIVE`, plus rows marked `applied` in `resume/outcomes.csv` that ACTIVE does not list. When an entry has no fit score, the outcomes.csv score for the same req or title is used.
+- **Rank:** fit, plus 3 if 21 to 45 days old (plus 1 up to 75, minus 2 older), plus 5 for an open posting (minus 4 closed), plus 4 for a known contact, plus 3 / 1 / minus 1 / minus 3 for strong / medium / thin / weak sponsorship (only when `needs_sponsorship` is true), plus 2 when a person already moved it forward.
+- **Flags:**
+  - `-l` checks every posting link now (the same check as `live`).
+  - `-w` adds new candidates to the ledger; with `-l` it also records posting status and date.
+  - `-u` lists old applications with no fit score.
+  - `-o` rebuilds `handoff/rerun/worklist.md` in four groups: portal check, ready for a follow-up, waiting, closed.
+  - `-d` and `-m` change the 21-day and fit-70 limits.
+- **Coming up:** fit 70+ applications 14 to 20 days old, with the date each one qualifies.
+- It reads only local files and the posting links. Mail, portals and contacts are the RERUN chat's job.
+
 ## Known limits
 
 - h1bdata.info refuses Python's own TLS connection, so lookups use the system `curl`. Name matches are loose: read the filing names.
